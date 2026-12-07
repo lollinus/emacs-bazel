@@ -49,6 +49,24 @@
                  (const :tag "Single file" single))
   :group 'emacs-bazel)
 
+(defcustom emacs-bazel-materialize-prerequisites nil
+  "Whether `emacs-bazel-refresh' also forces compile prerequisites on disk.
+
+The aspect only inspects `CcInfo' metadata by default; some headers
+(e.g. a third-party library's genrule-generated compat shims) only
+exist once the action producing them actually runs.  When non-nil,
+the aspect build additionally requests the `sandbox_files' output
+group, which depends on Bazel's built-in
+`compilation_prerequisites_INTERNAL_' output group and forces those
+actions to execute, so clangd can jump into the resulting files.
+
+This roughly doubles aspect build cost (it is no longer metadata-only)
+and is equivalent to vscode-bazel's `bazelerator.cpp.sandbox' setting.
+Can be overridden per-project via the `materializePrerequisites' key
+in config.json; see `emacs-bazel-toggle-materialize-prerequisites'."
+  :type 'boolean
+  :group 'emacs-bazel)
+
 ;;;; Internal: workspace and config
 
 (defun emacs-bazel--workspace-root ()
@@ -136,7 +154,8 @@ Normalizes configurations and packages to use vectors (JSON arrays)."
     (configurations . ((default . ["--keep_going"])))
     (activeConfiguration . "default")
     (mode . ,(symbol-name emacs-bazel-default-mode))
-    (compileCommandsDir . :json-null)))
+    (compileCommandsDir . :json-null)
+    (materializePrerequisites . ,(if emacs-bazel-materialize-prerequisites t :json-false))))
 
 (defun emacs-bazel--get-config (root)
   "Get config for ROOT, creating default if needed."
@@ -157,6 +176,15 @@ Normalizes configurations and packages to use vectors (JSON arrays)."
   (let ((pkgs (alist-get 'packages config)))
     (if (vectorp pkgs) (append pkgs nil) (or pkgs nil))))
 
+(defun emacs-bazel--materialize-prerequisites-p (config)
+  "Return non-nil if CONFIG requests materializing compile prerequisites.
+Falls back to `emacs-bazel-materialize-prerequisites' when CONFIG has
+no explicit `materializePrerequisites' entry (e.g. an older config.json)."
+  (let ((v (if (assq 'materializePrerequisites config)
+               (alist-get 'materializePrerequisites config)
+             emacs-bazel-materialize-prerequisites)))
+    (and v (not (eq v :json-false)))))
+
 ;;;; Core: aspect build and compile_commands assembly
 
 (defun emacs-bazel--aspect-path (_root)
@@ -164,16 +192,19 @@ Normalizes configurations and packages to use vectors (JSON arrays)."
 _ROOT is the workspace root (unused but kept for future per-project overrides)."
   (concat emacs-bazel-config-dir "/cpp-info-aspect.bzl"))
 
-(defun emacs-bazel--build-aspects (root packages args)
+(defun emacs-bazel--build-aspects (root packages args &optional output-groups)
   "Run bazel build with the aspect for PACKAGES using ARGS in ROOT.
-Returns the compilation buffer."
+OUTPUT-GROUPS is a list of aspect output group names to request;
+defaults to just `\"cpp_info_files\"'.  Returns the compilation buffer."
   (let* ((default-directory root)
          (aspect-rel (emacs-bazel--aspect-path root))
+         (groups (or output-groups '("cpp_info_files")))
          (cmd (append bazel-command
                       (list "build")
                       packages
                       (list (format "--aspects=%s%%cpp_info_aspect" aspect-rel)
-                           "--output_groups=cpp_info_files")
+                           (concat "--output_groups="
+                                   (mapconcat #'identity groups ",")))
                       args)))
     (compile (mapconcat #'shell-quote-argument cmd " "))))
 
@@ -273,7 +304,10 @@ With prefix ARG, prompt to select a configuration first."
     (unless packages
       (user-error "No packages configured.  Use `emacs-bazel-add-package' first"))
     ;; Set up sentinel to assemble after build completes
-    (let ((buf (emacs-bazel--build-aspects root packages args)))
+    (let* ((output-groups (if (emacs-bazel--materialize-prerequisites-p config)
+                              '("cpp_info_files" "sandbox_files")
+                            '("cpp_info_files")))
+           (buf (emacs-bazel--build-aspects root packages args output-groups)))
       (with-current-buffer buf
         (add-hook 'compilation-finish-functions
                   (lambda (_buf msg)
@@ -315,6 +349,24 @@ With prefix ARG, prompt to select a configuration first."
     (setf (alist-get 'packages config) (vconcat packages))
     (emacs-bazel--write-config root config)
     (message "Removed %s (%d packages remaining)" choice (length packages))))
+
+;;;###autoload
+(defun emacs-bazel-toggle-materialize-prerequisites ()
+  "Toggle whether `emacs-bazel-refresh' materializes compile prerequisites.
+When enabled, the aspect build additionally requests the
+`sandbox_files' output group so that generated headers (e.g. a
+third-party library's genrule-produced compat shims) are actually
+built and present on disk for clangd xref, at the cost of a slower
+aspect build.  Persisted per-project in config.json."
+  (interactive)
+  (let* ((root (emacs-bazel--workspace-root))
+         (config (emacs-bazel--get-config root))
+         (new-value (not (emacs-bazel--materialize-prerequisites-p config))))
+    (setf (alist-get 'materializePrerequisites config)
+          (if new-value t :json-false))
+    (emacs-bazel--write-config root config)
+    (message "Materialize compile prerequisites: %s"
+             (if new-value "enabled" "disabled"))))
 
 ;;;###autoload
 (defun emacs-bazel-select-configuration ()

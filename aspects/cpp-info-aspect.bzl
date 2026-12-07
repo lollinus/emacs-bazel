@@ -3,10 +3,27 @@
 # compiler path, flags, and source file list — used to assemble
 # compile_commands.json for clangd.
 #
+# Also exposes an optional "sandbox_files" output group (mirroring
+# vscode-bazel's "sandbox_files"/"compilation_prerequisites_INTERNAL_"
+# trick) that forces Bazel to materialize every compile prerequisite of
+# the requested targets on disk under bazel-bin/, including headers that
+# only exist as the output of a genrule/generated action (e.g. a
+# third-party library's generated compat shims). Without requesting this
+# group, the aspect only inspects each target's CcInfo metadata — it does
+# not run the actions that produce those generated headers, so clangd
+# xref into them fails with "file not found" even though the aspect
+# build itself succeeds.
+#
 # Usage:
 #   bazel build //pkg/... \
 #     --aspects=.bazel-compdb/cpp-info-aspect.bzl%cpp_info_aspect \
 #     --output_groups=cpp_info_files \
+#     --keep_going
+#
+#   # Also materialize generated headers (e.g. for third-party deps):
+#   bazel build //pkg/... \
+#     --aspects=.bazel-compdb/cpp-info-aspect.bzl%cpp_info_aspect \
+#     --output_groups=cpp_info_files,sandbox_files \
 #     --keep_going
 #
 # Reference: https://bazel.build/extending/aspects
@@ -109,23 +126,30 @@ def _extract_compile_info(ctx, target, cc_toolchain, feature_configuration):
         args = flags,
     )
 
+def _transitive_output_group(ctx, group_name):
+    """Collect a named output group transitively from deps/implementation_deps."""
+    transitive = []
+    for attr_name in ("deps", "implementation_deps"):
+        if hasattr(ctx.rule.attr, attr_name):
+            for dep in getattr(ctx.rule.attr, attr_name):
+                if OutputGroupInfo in dep and hasattr(dep[OutputGroupInfo], group_name):
+                    transitive.append(getattr(dep[OutputGroupInfo], group_name))
+    return transitive
+
 def _cpp_info_aspect_impl(target, ctx):
     """Aspect implementation: emit .cpp_info.json for each cc_* target."""
 
     # Only process targets that have CcInfo and are cc_* rules
     if not CcInfo in target or ctx.rule.kind.find("cc") == -1:
         # Propagate through deps even for non-cc targets
-        transitive = []
-        for attr_name in ("deps", "implementation_deps"):
-            if hasattr(ctx.rule.attr, attr_name):
-                for dep in getattr(ctx.rule.attr, attr_name):
-                    if OutputGroupInfo in dep and hasattr(dep[OutputGroupInfo], "cpp_info_files"):
-                        transitive.append(dep[OutputGroupInfo].cpp_info_files)
+        cpp_info_transitive = _transitive_output_group(ctx, "cpp_info_files")
+        sandbox_transitive = _transitive_output_group(ctx, "sandbox_files")
 
         return [
             CppInfoAspectInfo(),
             OutputGroupInfo(
-                cpp_info_files = depset([], transitive = transitive),
+                cpp_info_files = depset([], transitive = cpp_info_transitive),
+                sandbox_files = depset([], transitive = sandbox_transitive),
             ),
         ]
 
@@ -159,17 +183,24 @@ def _cpp_info_aspect_impl(target, ctx):
     )
 
     # Collect transitive cpp_info_files from deps
-    transitive = []
-    for attr_name in ("deps", "implementation_deps"):
-        if hasattr(ctx.rule.attr, attr_name):
-            for dep in getattr(ctx.rule.attr, attr_name):
-                if OutputGroupInfo in dep and hasattr(dep[OutputGroupInfo], "cpp_info_files"):
-                    transitive.append(dep[OutputGroupInfo].cpp_info_files)
+    cpp_info_transitive = _transitive_output_group(ctx, "cpp_info_files")
+
+    # Collect (or force materialization of) this target's compile
+    # prerequisites, including any generated/genrule headers it depends on.
+    # "compilation_prerequisites_INTERNAL_" is a built-in output group that
+    # Bazel's C++ rules populate with every file an action needs to run —
+    # requesting it is what actually triggers the generating actions.
+    sandbox_transitive = _transitive_output_group(ctx, "sandbox_files")
+    if "compilation_prerequisites_INTERNAL_" in target.output_groups:
+        sandbox_files = target.output_groups["compilation_prerequisites_INTERNAL_"]
+    else:
+        sandbox_files = depset([], transitive = sandbox_transitive)
 
     return [
         CppInfoAspectInfo(),
         OutputGroupInfo(
-            cpp_info_files = depset([output], transitive = transitive),
+            cpp_info_files = depset([output], transitive = cpp_info_transitive),
+            sandbox_files = sandbox_files,
         ),
     ]
 

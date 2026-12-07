@@ -52,6 +52,31 @@ configure which packages to index:
 Interactive commands allow adding/removing packages and switching
 configurations with persistence.
 
+** Materializing Generated Headers (clangd xref into vendored/third-party code)
+
+The compile-info aspect normally only inspects each target's =CcInfo=
+metadata — it never runs the actions that produce generated headers
+(e.g. a vendored third-party library's =genrule=-generated compat
+shims). If such a header is =#include='d but was never built, clangd
+cannot open it and xref breaks for anything reachable through it. For
+example, a vendored third-party header may include a =genrule=-generated
+compatibility shim that only exists on disk once its generating action
+has actually run.
+
+Set =emacs-bazel-materialize-prerequisites= to =t= (globally), or toggle
+it per-project with =M-x emacs-bazel-toggle-materialize-prerequisites=,
+to additionally request the aspect's =sandbox_files= output group.
+This forces Bazel to run those generating actions — mirroring
+vscode-bazel's =bazelerator.cpp.sandbox= setting — at the cost of a
+slower, no-longer-metadata-only aspect build. The setting is persisted
+as =materializePrerequisites= in =config.json=:
+
+#+begin_src json
+{
+  "materializePrerequisites": true
+}
+#+end_src
+
 ** Build and Test Commands
 
 - =emacs-bazel-build= — prompts for a target (with =bazel.el= completion)
@@ -61,6 +86,8 @@ configurations with persistence.
   from the project's =config.json=
 - With =C-u= prefix, =emacs-bazel-refresh= also lets you pick a
   configuration for the aspect build
+- =emacs-bazel-toggle-materialize-prerequisites= — toggle forcing
+  generated-header materialization for xref (see above)
 
 ** Debug with GDB
 
@@ -110,7 +137,7 @@ Then in your Emacs config:
 emacs-bazel/
 ├── emacs-bazel.el              — core: config, aspect build, compile_commands
 ├── emacs-bazel-debug.el        — GDB integration
-├── emacs-bazel-test.el         — ERT test suite (36 tests)
+├── emacs-bazel-test.el         — ERT test suite (45 tests)
 ├── emacs-bazel-pkg.el          — package metadata
 ├── aspects/
 │   └── cpp-info-aspect.bzl     — Bazel aspect for C++ compile info extraction

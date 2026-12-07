@@ -108,6 +108,118 @@ Creates parent directories as needed."
       (should (file-exists-p (emacs-bazel--config-file root)))
       (should (equal (alist-get 'activeConfiguration config) "default")))))
 
+;;;; materializePrerequisites tests
+
+(ert-deftest emacs-bazel-test-default-config-materialize-prerequisites-false ()
+  "Default config disables materializePrerequisites unless the defcustom is set."
+  (let ((emacs-bazel-materialize-prerequisites nil))
+    (let ((config (emacs-bazel--default-config)))
+      (should (assq 'materializePrerequisites config))
+      (should-not (emacs-bazel--materialize-prerequisites-p config)))))
+
+(ert-deftest emacs-bazel-test-default-config-materialize-prerequisites-follows-defcustom ()
+  "Default config honours a non-nil `emacs-bazel-materialize-prerequisites'."
+  (let ((emacs-bazel-materialize-prerequisites t))
+    (let ((config (emacs-bazel--default-config)))
+      (should (emacs-bazel--materialize-prerequisites-p config)))))
+
+(ert-deftest emacs-bazel-test-materialize-prerequisites-roundtrip ()
+  "materializePrerequisites survives a write/read roundtrip."
+  (emacs-bazel-test--with-temp-workspace
+    (let ((config (emacs-bazel--default-config)))
+      (setf (alist-get 'materializePrerequisites config) t)
+      (emacs-bazel--write-config root config)
+      (let ((read-back (emacs-bazel--read-config root)))
+        (should (emacs-bazel--materialize-prerequisites-p read-back))))))
+
+(ert-deftest emacs-bazel-test-materialize-prerequisites-p-missing-key-falls-back ()
+  "An older config without the key falls back to the defcustom."
+  (let ((emacs-bazel-materialize-prerequisites t)
+        (config `((activeConfiguration . "default"))))
+    (should (emacs-bazel--materialize-prerequisites-p config))))
+
+(ert-deftest emacs-bazel-test-toggle-materialize-prerequisites ()
+  "emacs-bazel-toggle-materialize-prerequisites flips and persists the setting."
+  (emacs-bazel-test--with-temp-workspace
+    (let ((config (emacs-bazel--default-config)))
+      (emacs-bazel--write-config root config))
+    (cl-letf (((symbol-function 'emacs-bazel--workspace-root)
+               (lambda () root)))
+      (should-not (emacs-bazel--materialize-prerequisites-p
+                   (emacs-bazel--read-config root)))
+      (emacs-bazel-toggle-materialize-prerequisites)
+      (should (emacs-bazel--materialize-prerequisites-p
+               (emacs-bazel--read-config root)))
+      (emacs-bazel-toggle-materialize-prerequisites)
+      (should-not (emacs-bazel--materialize-prerequisites-p
+                   (emacs-bazel--read-config root))))))
+
+(ert-deftest emacs-bazel-test-build-aspects-default-output-groups ()
+  "build-aspects requests only cpp_info_files by default."
+  (emacs-bazel-test--with-temp-workspace
+    (let (compiled-cmd)
+      (cl-letf (((symbol-function 'compile)
+                 (lambda (cmd &rest _) (setq compiled-cmd cmd)
+                   (generate-new-buffer "*fake-compile*"))))
+        (unwind-protect
+            (emacs-bazel--build-aspects root '("//foo/...") nil)
+          (when (get-buffer "*fake-compile*") (kill-buffer "*fake-compile*"))))
+      (should (string-match-p "--output_groups.?=cpp_info_files\\b" compiled-cmd))
+      (should-not (string-match-p "sandbox_files" compiled-cmd)))))
+
+(ert-deftest emacs-bazel-test-build-aspects-with-sandbox-files ()
+  "build-aspects requests sandbox_files when passed as an output group."
+  (emacs-bazel-test--with-temp-workspace
+    (let (compiled-cmd)
+      (cl-letf (((symbol-function 'compile)
+                 (lambda (cmd &rest _) (setq compiled-cmd cmd)
+                   (generate-new-buffer "*fake-compile*"))))
+        (unwind-protect
+            (emacs-bazel--build-aspects root '("//foo/...") nil
+                                       '("cpp_info_files" "sandbox_files"))
+          (when (get-buffer "*fake-compile*") (kill-buffer "*fake-compile*"))))
+      (should (string-match-p
+               "--output_groups.?=cpp_info_files.?,sandbox_files" compiled-cmd)))))
+
+(ert-deftest emacs-bazel-test-refresh-passes-sandbox-files-when-enabled ()
+  "emacs-bazel-refresh requests sandbox_files when materializePrerequisites is set."
+  (emacs-bazel-test--with-temp-workspace
+    (let* ((config (emacs-bazel--default-config))
+           (compiled-cmd nil)
+           (default-directory root))
+      (setf (alist-get 'packages config) (vconcat '("//foo/...")))
+      (setf (alist-get 'materializePrerequisites config) t)
+      (emacs-bazel--write-config root config)
+      (cl-letf (((symbol-function 'compile)
+                 (lambda (cmd &rest _) (setq compiled-cmd cmd)
+                   (generate-new-buffer "*fake-compile*")))
+                ((symbol-function 'emacs-bazel--workspace-root)
+                 (lambda () root)))
+        (unwind-protect
+            (emacs-bazel-refresh)
+          (when (get-buffer "*fake-compile*") (kill-buffer "*fake-compile*"))))
+      (should (string-match-p
+               "--output_groups.?=cpp_info_files.?,sandbox_files" compiled-cmd)))))
+
+(ert-deftest emacs-bazel-test-refresh-omits-sandbox-files-when-disabled ()
+  "emacs-bazel-refresh requests only cpp_info_files by default."
+  (emacs-bazel-test--with-temp-workspace
+    (let* ((config (emacs-bazel--default-config))
+           (compiled-cmd nil)
+           (default-directory root))
+      (setf (alist-get 'packages config) (vconcat '("//foo/...")))
+      (emacs-bazel--write-config root config)
+      (cl-letf (((symbol-function 'compile)
+                 (lambda (cmd &rest _) (setq compiled-cmd cmd)
+                   (generate-new-buffer "*fake-compile*")))
+                ((symbol-function 'emacs-bazel--workspace-root)
+                 (lambda () root)))
+        (unwind-protect
+            (emacs-bazel-refresh)
+          (when (get-buffer "*fake-compile*") (kill-buffer "*fake-compile*"))))
+      (should (string-match-p "--output_groups.?=cpp_info_files\\b" compiled-cmd))
+      (should-not (string-match-p "sandbox_files" compiled-cmd)))))
+
 ;;;; Config directory setup tests
 
 (ert-deftest emacs-bazel-test-ensure-config-dir-creates-build ()
